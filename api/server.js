@@ -1,5 +1,5 @@
 // File: api/server.js
-// (นี่คือเวอร์ชันเต็ม ที่มีการแก้ไข 1 จุดใน GET /admin/subjects/:id/daily-roster)
+// (เวอร์ชันอัปเดต: 1. ป้องกันเช็คชื่อซ้ำ 2. สลับลำดับการเช็ค)
 
 const express = require('express');
 const axios = require('axios');
@@ -370,7 +370,7 @@ app.get('/admin/subjects/:id/details', authenticateAdminToken, async (req, res) 
                         full_name: true,
                         face_embedding: true, 
                         is_active: true,
-                        subjects: { // (โค้ดจากครั้งที่แล้ว)
+                        subjects: { 
                             select: {
                                 subject_id: true
                             }
@@ -735,13 +735,11 @@ app.get('/admin/subjects/:id/daily-roster', authenticateAdminToken, async (req, 
                     image_url: log.image_url
                 };
             } else {
-                // ⭐️ 1. [นี่คือจุดที่แก้ไข] ⭐️
-                // เปลี่ยนจาก 'Absent' เป็นสถานะกลางๆ
                 return {
                     user_id: user.user_id,
                     username: user.username,
                     full_name: user.full_name,
-                    status: 'Not_Checked_In', // ❗️ แก้ไข
+                    status: 'Not_Checked_In',
                     check_in_time: null,
                     image_url: null
                 };
@@ -876,11 +874,16 @@ app.post('/login', async (req, res) => {
     res.status(500).json({ error: 'Login failed due to server error' });
   }
 });
-app.post('/register-my-face', authenticateUserToken, upload.single('image'), async (req, res) => {
+
+// (นี่คือ /register-my-face เวอร์ชัน Averaging จากครั้งที่แล้ว)
+app.post('/register-my-face', authenticateUserToken, upload.array('images', 3), async (req, res) => {
   const userId = req.user.user_id;
   console.log(`API: Received face registration from user ${userId} (${req.user.username})`);
-  const AI_REGISTER_URL = process.env.AI_API_URL + '/register-face';
-  if (!req.file) { return res.status(400).json({ error: 'No image file uploaded' }); }
+  const AI_REGISTER_URL = process.env.AI_API_URL + '/register-face-average'; 
+  if (!req.files || req.files.length === 0) { 
+    return res.status(400).json({ error: 'No image files uploaded' }); 
+  }
+  console.log(`API: Received ${req.files.length} images for averaging.`);
   try {
     const existingUser = await prisma.users.findUnique({ where: { user_id: userId }, select: { face_embedding: true } });
     if (!existingUser) { return res.status(404).json({ error: 'User not found' }); }
@@ -889,18 +892,20 @@ app.post('/register-my-face', authenticateUserToken, upload.single('image'), asy
       return res.status(409).json({ error: 'Face already registered' });
     }
     const form = new FormData();
-    form.append('image', req.file.buffer, {
-      filename: `user_${userId}_register.jpg`,
-      contentType: req.file.mimetype
-    });
-    console.log(`API: Sending face registration to AI for user ${userId}...`);
+    for (const file of req.files) {
+      form.append('files', file.buffer, {
+        filename: file.originalname || `user_${userId}_reg.jpg`,
+        contentType: file.mimetype
+      });
+    }
+    console.log(`API: Sending ${req.files.length} faces to AI for averaging...`);
     const aiResponse = await axios.post(AI_REGISTER_URL, form, {
       headers: form.getHeaders(),
-      timeout: 30000 
+      timeout: 45000 
     });
     const { embedding } = aiResponse.data;
     if (!embedding || !Array.isArray(embedding)) {
-      console.error(`API: AI service returned invalid embedding for user ${userId}`);
+      console.error(`API: AI service returned invalid averaged embedding for user ${userId}`);
       return res.status(500).json({ error: "AI service returned invalid data" });
     }
     const embeddingString = JSON.stringify(embedding);
@@ -908,21 +913,24 @@ app.post('/register-my-face', authenticateUserToken, upload.single('image'), asy
       where: { user_id: userId },
       data: { face_embedding: embeddingString },
     });
-    console.log(`API: Face registered successfully for user ${userId}`);
+    console.log(`API: Face registered successfully (Averaged) for user ${userId}`);
     res.json({ message: 'Face registered successfully' });
   } catch (e) {
-    if (e.response && e.response.data && e.response.data.error) {
-      console.error(`API: AI Error during face registration for user ${userId}: ${e.response.data.error}`);
-      return res.status(400).json({ error: `AI Error: ${e.response.data.error}`});
+    if (e.response && e.response.data && e.response.data.detail) { 
+      console.error(`API: AI Error during face registration for user ${userId}: ${e.response.data.detail}`);
+      return res.status(400).json({ error: `AI Error: ${e.response.data.detail}`});
     }
     if (axios.isAxiosError(e) && e.code === 'ECONNABORTED') {
-      console.error(`API: AI call timed out for user ${userId} during registration`);
+      console.error(`API: AI call timed out for user ${userId} during avg registration`);
       return res.status(504).json({ error: 'AI service timed out. Please try again.' });
     }
-    console.error(`API Error in /register-my-face for user ${userId}:`, e);
+    console.error(`API Error in /register-my-face (avg) for user ${userId}:`, e);
     res.status(500).json({ error: 'Failed to register face due to server error' });
   }
 });
+
+
+// ⬇️ --- ⭐️⭐️⭐️ [แก้ไข] Endpoint นี้ถูกอัปเดต ⭐️⭐️⭐️ --- ⬇️
 app.post('/check-in', authenticateUserToken, upload.single('image'), async (req, res) => {
     const userId = req.user.user_id;
     const { latitude, longitude, subject_id } = req.body;
@@ -941,18 +949,43 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
     }
 
     try {
+        // ⭐️ [NEW] 1. ตั้งค่าตัวแปรเวลา (ใช้ TZ=Asia/Bangkok จาก docker-compose)
         const now = new Date();
-        const today = new Date(now); 
-        today.setHours(0, 0, 0, 0); 
+        const startOfDay = new Date(now); 
+        startOfDay.setHours(0, 0, 0, 0); 
+        const endOfDay = new Date(now);
+        endOfDay.setHours(23, 59, 59, 999);
         const currentDayOfWeek = now.getDay(); 
 
+        // ⭐️ [NEW] 2. ตรวจสอบการเช็คซ้ำ (Check #1)
+        // (เช็คว่า user นี้ เช็ควิชานี้ "วันนี้" ไปหรือยัง)
+        const existingLogsToday = await prisma.attendance_logs.findMany({
+            where: {
+                user_id: userId,
+                subject_id: parsedSubjectId,
+                check_in_time: {
+                    gte: startOfDay,
+                    lte: endOfDay
+                }
+            }
+        });
+
+        if (existingLogsToday.length > 0) {
+            console.log(`API: User ${userId} check-in failed (Already checked in today for subject ${parsedSubjectId}).`);
+            // 409 Conflict
+            return res.status(409).json({ error: 'Check-in failed: You have already checked in for this class today.' });
+        }
+
+
+        // ⭐️ [RE-ORDERED] 3. ตรวจสอบตารางเวลา (Check #2)
+        // (คุณขอให้เช็คส่วนนี้ก่อน)
         const activeSchedules = await prisma.class_schedules.findMany({
             where: {
                 subject_id: parsedSubjectId,
                 is_active: true,
                 day_of_week: currentDayOfWeek, 
-                start_date: { lte: today },    
-                end_date:   { gte: today }     
+                start_date: { lte: startOfDay }, // ใช้ startOfDay (00:00)
+                end_date:   { gte: startOfDay }  // ใช้ startOfDay (00:00)
             }
         });
 
@@ -982,6 +1015,9 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
             return res.status(403).json({ error: `Check-in failed: The check-in window for today (${timeSlots}) is not open.` });
         }
 
+
+        // ⭐️ [RE-ORDERED] 4. ตรวจสอบระยะทาง (Check #3)
+        // (คุณขอให้เช็คส่วนนี้เป็นลำดับถัดมา)
         const activeGeofences = await prisma.geofences.findMany({ where: { is_active: true } });
         let isInGeofence = false;
         let distanceToCenter = Infinity;
@@ -1002,6 +1038,9 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
             return res.status(403).json({ error: 'Check-in failed: You are not within an authorized area.' });
         }
 
+
+        // ⭐️ [EXISTING] 5. ตรวจสอบใบหน้า (Check #4 & #5)
+        // (นี่คือขั้นตอนสุดท้าย)
         const user = await prisma.users.findUnique({ where: { user_id: userId }, select: { face_embedding: true } });
         if (!user) { return res.status(404).json({ error: 'User not found during check-in.' }); }
         if (!user.face_embedding || user.face_embedding.length < 2) {
@@ -1027,6 +1066,8 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
             return res.status(403).json({ error: 'Check-in failed: Face does not match.' });
         }
 
+
+        // ⭐️ [EXISTING] 6. สำเร็จ: บันทึก Log
         const timestamp = Date.now();
         const filename = `user_${userId}_checkin_${timestamp}${path.extname(req.file.originalname || '.jpg')}`;
         const savedImagePath = path.join(__dirname, 'uploads', filename);
@@ -1051,6 +1092,7 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
                 is_in_geofence: true,
                 face_match_distance: distance,
                 image_url: imageUrl
+                // check_in_time จะถูกตั้งค่าอัตโนมัติ (default now())
             }
         });
         
@@ -1060,10 +1102,12 @@ app.post('/check-in', authenticateUserToken, upload.single('image'), async (req,
     } catch (e) {
         console.error(`API Error in /check-in process for user ${userId}:`, e);
         if (e.response?.data?.error) { return res.status(400).json({ error: `AI Error: ${e.response.data.error}`}); }
+        if (e.response?.data?.detail) { return res.status(400).json({ error: `AI Error: ${e.response.data.detail}`}); } 
         if (axios.isAxiosError(e) && e.code === 'ECONNABORTED') { return res.status(504).json({ error: 'AI service timed out.' }); }
         res.status(500).json({ error: 'Check-in process failed due to server error.' });
     }
 });
+// ⬆️ --- ⭐️⭐️⭐️ สิ้นสุดการแก้ไข ⭐️⭐️⭐️ --- ⬆️
 
 
 // --- 8. Test Endpoint ---

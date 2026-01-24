@@ -36,6 +36,7 @@ services:
     environment:
       DATABASE_URL: 'postgresql://admin:password123@db:5432/attendance_db'
       AI_API_URL: 'http://ai:5001' # URL ภายใน Docker network
+      TZ: 'Asia/Bangkok'
       # JWT_SECRET: 'your-very-secret-key-change-this' # (ควรตั้งค่าตรงนี้ หรือ .env)
     volumes:
        - ./api/uploads:/app/uploads # ⭐️ Map โฟลเดอร์ uploads ออกมาข้างนอก
